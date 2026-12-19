@@ -1,5 +1,6 @@
 #include <opencv2/opencv.hpp>
 #include <iostream>
+#include <utility>
 
 static char digits[] = "0123456789";
 static char smallLetters[] = "abcdefghijklmnopqrstuvwxyz ";
@@ -12,15 +13,31 @@ static char all[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW
 #define SS3C PACK(false, 3, false) // Single Sector 3 channels
 #define SS6C PACK(false, 6, false) // Single Sector 6 channels
 
-#define MS3C PACK(false,  3, true) // Multi Sector 3 channels
-#define MS6C PACK(false,  6, true) // Multi Sector 6 channels
-#define MS9C PACK(false,  9, true) // Multi Sector 9 channels
+#define AMS3C PACK(false,  3, true) // Multi Sector 3 channels
+#define AMS6C PACK(false,  6, true) // Multi Sector 6 channels
+#define AMS9C PACK(false,  9, true) // Multi Sector 9 channels
 
 
 static char* keysets[] = {
     digits, smallLetters, bigLetters, letters, symbols, all
 };
 static int keysetLengths[6] = {10, 26, 26, 52, 30, 92};
+#define KEYSET_COUNT 6
+
+static cv::Vec3b pack(cv::Vec3b baseColor, int data, bool pm1, bool pm2, bool pm3) {
+    int div3 = data / 3;
+    int rem3 = data % 3;
+    // std::cout << "div3: " << div3 << ", rem3: " << rem3 << std::endl;
+    // std::cout << "pm1: " << pm1 << ", pm2: " << pm2 << ", pm3: " << pm3 << std::endl;
+    // std::cout << "baseColor: " << baseColor << std::endl;
+    cv::Vec3b result = {static_cast<unsigned char>(baseColor[0] + div3 * (pm1? -1: 1)), static_cast<unsigned char>(baseColor[1] + div3 * (pm2? -1: 1)), static_cast<unsigned char>(baseColor[2] + (div3 + rem3) * (pm3? -1: 1))};
+    // std::cout << "result: " << result << std::endl << std::endl << std::endl;
+    return result;
+}
+
+static int diff(cv::Vec3b base, cv::Vec3b data) {
+    return abs(base[0] - data[0]) + abs(base[1] - data[1]) + abs(base[2] - data[2]);
+}
 
 static int firstIndexOf(char c, const char* list) {
     int i = 0;
@@ -609,33 +626,361 @@ static void encodeSS6C(const std::string& message, cv::Mat& image) {
 }
 }
 
+namespace ams {
+#define MODE_ENCODE 0
+#define MODE_DECODE 1
+#define CHECKSUM_CHECKS 5
+    class AMS {
+        int mode;
+        cv::Mat& image;
+        sector sec;
+        int sectorLength;
+        cv::Vec3b* flatImage;
+        int imageLength;
+
+    public:
+        AMS(cv::Mat& image, int mode) : image(image) {
+            this->image = image;
+            this->mode = mode;
+
+            flatImage = new cv::Vec3b[image.rows * image.cols];
+            imageLength = image.rows * image.cols;
+            for (int x = 0; x < image.rows; x++) {
+                for (int y = 0; y < image.cols; y++) {
+                    auto pixel = image.at<cv::Vec3b>(x, y);
+                    flatImage[(x * image.cols + y)] = pixel;
+                }
+            }
+        }
+
+        static int computeChecksum(const std::string& message) {
+            int checksum = 0;
+            int checks[CHECKSUM_CHECKS] = {2, 3, 5, 7, 11};
+            int sum = 0;
+            for (const char c: message) {
+                sum += c;
+            }
+            for (int i = 0; i < CHECKSUM_CHECKS; i++) {
+                checksum |= (sum % checks[i] == 0) << i;
+            }
+            return checksum;
+        }
+
+        ~AMS() {
+            delete[] flatImage;
+        }
+
+        bool findSector(int length) {
+            float threshold = computeThreshold(image);
+            sector bestSector = findBestSector(image, length, threshold);
+            if (bestSector.length == 0) {
+                return false;
+            }
+            sectorLength = bestSector.length;
+            sec = bestSector;
+            return true;
+        }
+
+        void encode(const std::string& message) {
+            int keyset = getSmallestKeyset(message);
+            if (!findSector(message.length() + 12)) {
+                throw std::runtime_error("Failed to find suitable sector");
+            }
+
+            int flatStartIndex = sec.startY * image.cols + sec.startX;
+            int checksum = computeChecksum(message);
+
+            int max = std::max(keysetLengths[keyset] / 3, checksum);
+
+            bool pm1, pm2, pm3;
+            pm1 = (sec.color[0] + max) > 255;
+            pm2 = (sec.color[1] + max) > 255;
+            pm3 = (sec.color[2] + max) > 255;
+
+            std::cout << "SETTING BASE COLOR" << std::endl << std::endl;
+
+            for (int i = 0; i < sec.length; i++) {
+                flatImage[flatStartIndex + i] = pack(sec.color, 0, pm1, pm2, pm3);
+            }
+
+            std::cout << "SETTING FLAGS" << std::endl << std::endl;
+
+            int idx = 0;
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 0, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 3, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 6, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 3, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, keyset, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, checksum, pm1, pm2, pm3);
+
+            std::cout << "SETTING DATA" << std::endl << std::endl;
+
+            for (char c: message) {
+                std::cout << "c: " << c << std::endl;
+                flatImage[flatStartIndex + idx++] = pack(sec.color, firstIndexOf(c, keysets[keyset]), pm1, pm2, pm3);
+            }
+
+            std::cout << "SETTING END FLAGS" << std::endl << std::endl;
+
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 0, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, checksum, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 3, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 6, pm1, pm2, pm3);
+            flatImage[flatStartIndex + idx++] = pack(sec.color, 3, pm1, pm2, pm3);
+
+            std::cout << "Encoded sector: " << sec.startX << ", " << sec.startY << std::endl;
+            flatImage[flatStartIndex - 1] = cv::Vec3b(0, 0, 0);
+
+        }
+
+        void finish() {
+            for (int x = 0; x < image.rows; x++) {
+                for (int y = 0; y < image.cols; y++) {
+                    image.at<cv::Vec3b>(x, y) = flatImage[(x * image.cols + y)];
+                }
+            }
+        }
+
+        // Encoded image structure
+        // [BASE][BASE+3][BASE+6][BASE+3][BASE+6][BASE+KEYSET][BASE+CHECKSUM][DATA...][TERMINATOR][BASE+CHECKSUM][BASE+3][BASE+6][BASE+3]
+        //   0     1       2        3       4           5            6          ...       n-4            n-3       n-2     n-1      n
+
+        // TERMINATOR has offset 0 (= base color)
+        std::string findEncodedSector() {
+            for (const sector& candidate: findPossibleSectors(image, 13, computeThreshold(image) * 2)) {
+                std::cout << "Checking sector: " << candidate.startX << ", " << candidate.startY << std::endl;
+
+                int startFlatPos = candidate.startY * image.cols + candidate.startX;
+                bool valid = true;
+                int index = 0;
+
+                // Check whether the sector is valid
+                int startFlatIndex = candidate.startY * image.cols + candidate.startX;
+                int endFlatIndex = startFlatIndex + candidate.length;
+                if (endFlatIndex >= imageLength) {
+                    std::cout << "Sector length is out of bounds" << std::endl;
+                    continue;
+                }
+
+                // Check whether the sector is valid (presumed length is not out of bounds)
+                cv::Vec3b base = flatImage[startFlatIndex];
+
+                if (
+                    !expect(flatImage[startFlatIndex + index++], base, 0) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 3) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 6) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 3)) {
+                    std::cout << "Sector is invalid (invalid start)" << std::endl;
+                    continue;
+                    } // Check whether the first 4 condition block is good.
+
+                int keyset = diff(base, flatImage[startFlatIndex + index++]);
+                if (keyset >= KEYSET_COUNT) {
+                    std::cout << "Sector is invalid (invalid keyset)" << std::endl;
+                    continue;
+                }
+                int checksum = diff(base, flatImage[startFlatIndex + index++]);
+
+                std::list<int> offsets;
+                do {
+                    cv::Vec3b currentPixel = flatImage[startFlatIndex + index++];
+                    int d= diff(base, currentPixel);
+                    if (d == 0) {
+                        break;
+                    }
+
+                    offsets.push_back(d);
+                } while (valid && index + startFlatPos < imageLength);
+
+                if (
+                    !expect(flatImage[startFlatIndex + index++], base, checksum) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 3) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 6) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 3)) {
+                    std::cout << "Sector is invalid (invalid second checksum)" << std::endl;
+                        continue;
+                } // Check whether the second checksum is right and whether the last 3 conditions are good.
+
+                std::string message;
+                for (int o: offsets) {
+                    message += keysets[keyset][o];
+                }
+
+                int expectedChecksum = computeChecksum(message);
+                if (expectedChecksum != checksum) {
+                    std::cout << "Wrong message checksum for message: " << message << ". Expected checksum: " << expectedChecksum << ", got: " << checksum << std::endl;
+                    continue;
+                }
+
+                return message;
+            }
+
+            return "Meh... Couldn't find a mesage..";
+        }
+
+    private:
+
+        static bool expect(const cv::Vec3b& element, const cv::Vec3b& base, const int expectedOffset) {
+            if (expectedOffset == 0 && element == base) {
+                std::cout << "Expected offset: 0, got offset 0." << std::endl;
+                return true;
+            }
+            if (diff(base, element) != expectedOffset) {
+                std::cout << "Expected offset: " << expectedOffset << ", got offset: " << diff(base, element) << std::endl;
+                return false;
+            }
+            return true;
+        }
+
+        static std::list<sector> findPossibleSectors(cv::Mat& image, int minimumLength, float threshold) {
+            if (image.empty() || image.type() != CV_8UC3) {
+                throw std::runtime_error("Invalid image");
+            }
+
+            if (threshold <= 1.0f) {
+                throw std::runtime_error("Threshold must be greater than 1");
+            }
+
+            float tolerance = std::sqrt(threshold) / std::log10(threshold);
+
+            double sumRed = 0;
+            double sumGreen = 0;
+            double sumBlue = 0;
+
+            int length = 0;
+            cv::Vec2i startPosition;
+
+            std::list<sector> suitableSectors;
+
+            auto finalizeSector = [&]() {
+                if (length == 0 || length < minimumLength) return;
+
+                float avgRed = sumRed / length;
+                float avgGreen = sumGreen / length;
+                float avgBlue = sumBlue / length;
+
+                float averageBW = (avgRed + avgGreen + avgBlue) / 3.0f;
+
+                suitableSectors.push_back({
+                    startPosition[1],
+                    startPosition[0],
+                    length,
+                    averageBW,
+                    {
+                        static_cast<uint8_t>(avgRed),
+                        static_cast<uint8_t>(avgGreen),
+                        static_cast<uint8_t>(avgBlue)
+                    }
+                });
+            };
+
+            for (int y = 0; y < image.rows; y++) {
+                const cv::Vec3b* row = image.ptr<cv::Vec3b>(y);
+
+                for (int x = 0; x < image.cols; x++) {
+                    cv::Vec3b pixel = row[x];
+
+                    float r = pixel[0];
+                    float g = pixel[1];
+                    float b = pixel[2];
+
+                    if (length == 0) {
+                        startPosition = cv::Vec2i(y, x);
+
+                        sumRed = r;
+                        sumGreen = g;
+                        sumBlue = b;
+
+                        length = 1;
+                        continue;
+                    }
+
+                    float avgRed = sumRed / length;
+                    float avgGreen = sumGreen / length;
+                    float avgBlue = sumBlue / length;
+
+                    float dr = r - avgRed;
+                    float dg = g - avgGreen;
+                    float db = b - avgBlue;
+
+                    float distance = std::sqrt(dr * dr + dg * dg + db * db);
+
+                    if (distance <= tolerance) {
+                        sumRed += r;
+                        sumGreen += g;
+                        sumBlue += b;
+                        length++;
+                    } else {
+                        finalizeSector();
+
+                        startPosition = cv::Vec2i(y, x);
+
+                        sumRed = r;
+                        sumGreen = g;
+                        sumBlue = b;
+
+                        length = 1;
+                    }
+                }
+            }
+
+            finalizeSector();
+            return suitableSectors;
+        }
+    };
+
+    class ams3c: public AMS {
+        int mode;
+        int keyset = 0;
+        std::string message;
+        int checksum = 0;
+
+    public:
+        ams3c(int mode, cv::Mat& image) : AMS(image, mode) {
+            this->mode = mode;
+        }
+
+        ams3c initEncode(std::string& msg) {
+            message = std::move(msg);
+            checksum = computeChecksum(message);
+            keyset = getSmallestKeyset(message);
+
+            if (not findSector(message.length() * 3)) {
+                throw std::runtime_error("No suitable sector found");
+            }
+
+            return *this;
+        }
+
+        ams3c initDecode() {
+            return *this;
+        }
+    };
+}
+
 
 int main() {
     std::string message = "Hello! This is a very stongly secured message! :D";
     std::cout << "Alphabet chosen: " << getSmallestKeyset(message) << std::endl;
 
-    // // Create a 500x500 black image
-    // cv::Mat image(500, 500, CV_8UC3, cv::Scalar(0, 0, 0));
-    //
-    // // Change pixel at (100, 100) to red
-    // image.at<cv::Vec3b>(100, 100) = cv::Vec3b(0, 0, 255);
-    //
-    // // Draw a red rectangle
-    // cv::rectangle(
-    //     image,
-    //     cv::Point(150, 150),
-    //     cv::Point(350, 350),
-    //     cv::Scalar(0, 0, 255),
-    //     2
-    // );
-
     cv::Mat image = cv::imread("lanterne.png");
 
-    ss6c::encodeSS6C(message, image);
-    std::cout << "Image created!" << std::endl;
-    ss6c::decodeSS6C(image);
+    // ss6c::encodeSS6C(message, image);
+    // std::cout << "Image created!" << std::endl;
+    // ss6c::decodeSS6C(image);
 
-    // Save image
+    cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
+    ams::AMS ams = ams::AMS(image, MODE_ENCODE);
+    ams.encode("Hiiii this is a very fun little message hidden quite well in this little picture, good luck finding me!");
+    ams.finish();
+    cv::cvtColor(image, image, cv::COLOR_RGB2BGR);
 
+    cv::imwrite("outputAMS.png", image);
+
+    cv::Mat encodedImage = cv::imread("outputAMS.png");
+    cv::cvtColor(encodedImage, encodedImage, cv::COLOR_BGR2RGB);
+    ams::AMS ams2 = ams::AMS(encodedImage, MODE_DECODE);
+    std::string result = ams2.findEncodedSector();
+    std::cout << result << std::endl;
     return 0;
 }
