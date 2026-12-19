@@ -43,7 +43,7 @@ static int firstIndexOf(char c, const char* list) {
     int i = 0;
     while (list[i] != '\0') {
         if (list[i] == c) {
-            return i;
+            return i + 1;
         }
         i++;
     }
@@ -729,7 +729,8 @@ namespace ams {
             flatImage[flatStartIndex + idx++] = pack(sec.color, 3, pm1, pm2, pm3);
 
             std::cout << "Encoded sector: " << sec.startX << ", " << sec.startY << std::endl;
-            flatImage[flatStartIndex - 1] = cv::Vec3b(0, 0, 0);
+            // flatImage[flatStartIndex - 1] = cv::Vec3b(0, 0, 0);
+            std::cout << "Encoded flatStartIndex: " << flatStartIndex << std::endl;
 
         }
 
@@ -747,30 +748,23 @@ namespace ams {
 
         // TERMINATOR has offset 0 (= base color)
         std::string findEncodedSector() {
-            for (const sector& candidate: findPossibleSectors(image, 13, computeThreshold(image) * 2)) {
-                std::cout << "Checking sector: " << candidate.startX << ", " << candidate.startY << std::endl;
 
-                int startFlatPos = candidate.startY * image.cols + candidate.startX;
-                bool valid = true;
-                int index = 0;
+            std::vector<int> sectorCandidates = lookForPattern({0, 3, 6, 3}, 13);
 
-                // Check whether the sector is valid
-                int startFlatIndex = candidate.startY * image.cols + candidate.startX;
-                int endFlatIndex = startFlatIndex + candidate.length;
-                if (endFlatIndex >= imageLength) {
-                    std::cout << "Sector length is out of bounds" << std::endl;
-                    continue;
-                }
+            for (const int startFlatIndex: sectorCandidates) {
+                std::cout << "Checking sector: " << startFlatIndex << std::endl;
 
                 // Check whether the sector is valid (presumed length is not out of bounds)
                 cv::Vec3b base = flatImage[startFlatIndex];
+
+                int index = 0;
 
                 if (
                     !expect(flatImage[startFlatIndex + index++], base, 0) ||
                     !expect(flatImage[startFlatIndex + index++], base, 3) ||
                     !expect(flatImage[startFlatIndex + index++], base, 6) ||
                     !expect(flatImage[startFlatIndex + index++], base, 3)) {
-                    std::cout << "Sector is invalid (invalid start)" << std::endl;
+                    // std::cout << "Sector is invalid (invalid start). Start offsets were off." << std::endl;
                     continue;
                     } // Check whether the first 4 condition block is good.
 
@@ -790,21 +784,29 @@ namespace ams {
                     }
 
                     offsets.push_back(d);
-                } while (valid && index + startFlatPos < imageLength);
-
-                if (
-                    !expect(flatImage[startFlatIndex + index++], base, checksum) ||
-                    !expect(flatImage[startFlatIndex + index++], base, 3) ||
-                    !expect(flatImage[startFlatIndex + index++], base, 6) ||
-                    !expect(flatImage[startFlatIndex + index++], base, 3)) {
-                    std::cout << "Sector is invalid (invalid second checksum)" << std::endl;
-                        continue;
-                } // Check whether the second checksum is right and whether the last 3 conditions are good.
+                } while (index + startFlatIndex < imageLength);
 
                 std::string message;
                 for (int o: offsets) {
-                    message += keysets[keyset][o];
+                    message += keysets[keyset][o-1];
                 }
+
+                if (!expect(flatImage[startFlatIndex + index++], base, checksum)) {
+                    std::cout << "Sector is invalid (invalid second checksum)" << std::endl;
+                    // std::cout << "Expected checksum: " << checksum << std::endl;
+                    // std::cout << "Message checksum: " << computeChecksum(message) << std::endl;
+                    // std::cout << "Decoded message: " << message << std::endl;
+                    // std::cout << "Parsed checksum: " << diff(base, flatImage[startFlatIndex + index - 1]) << std::endl;
+                }
+
+                if (
+                    !expect(flatImage[startFlatIndex + index++], base, 3) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 6) ||
+                    !expect(flatImage[startFlatIndex + index++], base, 3)) {
+                    std::cout << "Sector is invalid (Invalid end block)" << std::endl;
+                        continue;
+                } // Check whether the second checksum is right and whether the last 3 conditions are good.
+
 
                 int expectedChecksum = computeChecksum(message);
                 if (expectedChecksum != checksum) {
@@ -820,13 +822,43 @@ namespace ams {
 
     private:
 
+        std::vector<int> lookForPattern(const std::vector<char>& _offsets, int minimumLength) {
+            int offsetCount = _offsets.size();
+            char offsets[offsetCount];
+            for (int i = 0; i < offsetCount; i++) {
+                offsets[i] = _offsets[i];
+            }
+
+            std::vector<int> results;
+
+            for (int i = 0; i < imageLength - offsetCount; i++) {
+
+                cv::Vec3b base = flatImage[i];
+                bool right = true;
+
+                for (int patternI = 0; patternI < offsetCount; patternI++) {
+                    char expectedOffset = offsets[patternI];
+                    int d = diff(base, flatImage[i + patternI]);
+                    if (d != expectedOffset) {
+                        right = false;
+                        break;
+                    }
+                }
+                if (right) {
+                    results.push_back(i);
+                }
+            }
+
+            return results;
+        }
+
         static bool expect(const cv::Vec3b& element, const cv::Vec3b& base, const int expectedOffset) {
             if (expectedOffset == 0 && element == base) {
-                std::cout << "Expected offset: 0, got offset 0." << std::endl;
+                // std::cout << "Expected offset: 0, got offset 0." << std::endl;
                 return true;
             }
             if (diff(base, element) != expectedOffset) {
-                std::cout << "Expected offset: " << expectedOffset << ", got offset: " << diff(base, element) << std::endl;
+                // std::cout << "Expected offset: " << expectedOffset << ", got offset: " << diff(base, element) << std::endl;
                 return false;
             }
             return true;
@@ -960,7 +992,7 @@ namespace ams {
 
 
 int main() {
-    std::string message = "Hello! This is a very stongly secured message! :D";
+    std::string message = "0767879333";
     std::cout << "Alphabet chosen: " << getSmallestKeyset(message) << std::endl;
 
     cv::Mat image = cv::imread("lanterne.png");
@@ -971,7 +1003,7 @@ int main() {
 
     cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
     ams::AMS ams = ams::AMS(image, MODE_ENCODE);
-    ams.encode("Hiiii this is a very fun little message hidden quite well in this little picture, good luck finding me!");
+    ams.encode("0767879333");
     ams.finish();
     cv::cvtColor(image, image, cv::COLOR_RGB2BGR);
 
@@ -981,6 +1013,7 @@ int main() {
     cv::cvtColor(encodedImage, encodedImage, cv::COLOR_BGR2RGB);
     ams::AMS ams2 = ams::AMS(encodedImage, MODE_DECODE);
     std::string result = ams2.findEncodedSector();
+    std::cout << "FOUND MESSAGE!!!" << std::endl;
     std::cout << result << std::endl;
     return 0;
 }
