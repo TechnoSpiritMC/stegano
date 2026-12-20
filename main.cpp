@@ -84,14 +84,21 @@ static int getSmallestKeyset(const std::string& message) {
     return -1;
 }
 
+typedef struct {
+    float threshold;
+    int uniqueColors;
+    float avgPixelsPerColor;
+} ImageSpecs;
 
 #define CONTRAST_THRESHOLD 50
-static float computeThreshold(const cv::Mat& image) {
+
+
+static ImageSpecs fullThresholdInfo(const cv::Mat& image) {
     bool seen[6][6][6] = {};
     int uniqueColors = 0;
 
     for (int y = 0; y < image.rows; y++) {
-        const cv::Vec3b* row = image.ptr<cv::Vec3b>(y);
+        const auto* row = image.ptr<cv::Vec3b>(y);
 
         for (int x = 0; x < image.cols; x++) {
             int r = row[x][0] / CONTRAST_THRESHOLD;
@@ -112,7 +119,11 @@ static float computeThreshold(const cv::Mat& image) {
     std::cout << "Number of colors: " << uniqueColors << '\n'
               << "Average pixels per color: " << score << '\n';
 
-    return score;
+    return (ImageSpecs) {.threshold = score, .uniqueColors = uniqueColors, .avgPixelsPerColor = score};
+}
+
+static float computeThreshold(const cv::Mat& image) {
+    return fullThresholdInfo(image).threshold;
 }
 
 
@@ -257,6 +268,129 @@ static sector findBestSector(
     return bestSector;
 }
 
+template<typename T>
+static int firstIndexOf(std::vector<T> vec, T value) {
+    return std::distance(vec.begin(), std::min_element(vec.begin(), vec.end()));
+}
+
+static std::vector<sector> findMultipleSectors(
+    cv::Mat& image,
+    int desiredLength,
+    float threshold,
+    int count
+) {
+    if (image.empty() || image.type() != CV_8UC3) {
+        throw std::runtime_error("Invalid image");
+    }
+
+    if (threshold <= 1.0f) {
+        throw std::runtime_error("Threshold must be greater than 1");
+    }
+
+    float tolerance = std::sqrt(threshold) / std::log10(threshold);
+
+    double sumRed = 0;
+    double sumGreen = 0;
+    double sumBlue = 0;
+
+    int length = 0;
+    cv::Vec2i startPosition;
+
+    std::vector<sector> sectors(count);
+    std::vector<float> bestSectors(count, -1.0);
+    float minScore = -1.0;
+
+    auto finalizeSector = [&]() {
+        if (length == 0) return;
+
+        float avgRed = sumRed / length;
+        float avgGreen = sumGreen / length;
+        float avgBlue = sumBlue / length;
+
+        float averageBW = (avgRed + avgGreen + avgBlue) / 3.0f;
+
+        sector current = {
+            startPosition[1],
+            startPosition[0],
+            length,
+            averageBW,
+            {
+                static_cast<uint8_t>(avgRed),
+                static_cast<uint8_t>(avgGreen),
+                static_cast<uint8_t>(avgBlue)
+            }
+        };
+
+        float currentScore = score(current, desiredLength);
+
+        if (currentScore > minScore) {
+            int minimumScoreIndex = firstIndexOf<float>(bestSectors, minScore);
+            bestSectors[minimumScoreIndex] = currentScore;
+            sectors[minimumScoreIndex] = current;
+            minScore = *std::min_element(bestSectors.begin(), bestSectors.end());
+        }
+    };
+
+    for (int y = 0; y < image.rows; y++) {
+        const cv::Vec3b* row = image.ptr<cv::Vec3b>(y);
+
+        for (int x = 0; x < image.cols; x++) {
+            cv::Vec3b pixel = row[x];
+
+            float r = pixel[0];
+            float g = pixel[1];
+            float b = pixel[2];
+
+            if (length == 0) {
+                startPosition = cv::Vec2i(y, x);
+
+                sumRed = r;
+                sumGreen = g;
+                sumBlue = b;
+
+                length = 1;
+                continue;
+            }
+
+            float avgRed = sumRed / length;
+            float avgGreen = sumGreen / length;
+            float avgBlue = sumBlue / length;
+
+            float dr = r - avgRed;
+            float dg = g - avgGreen;
+            float db = b - avgBlue;
+
+            float distance = std::sqrt(dr * dr + dg * dg + db * db);
+
+            if (distance <= tolerance && length < desiredLength) {
+                sumRed += r;
+                sumGreen += g;
+                sumBlue += b;
+                length++;
+            } else {
+                finalizeSector();
+
+                startPosition = cv::Vec2i(y, x);
+
+                sumRed = r;
+                sumGreen = g;
+                sumBlue = b;
+
+                length = 1;
+            }
+        }
+    }
+
+    // Don't forget the final sector!
+    finalizeSector();
+
+    if (bestScore < 0) {
+        throw std::runtime_error("No sectors found");
+        //todo: Multi sector sequential encoding?
+    }
+
+    return bestSector;
+}
 
 static void fillSector(cv::Mat& image, sector& sector) {
     int starX = sector.startX;
@@ -631,6 +765,7 @@ namespace ams {
 #define MODE_DECODE 1
 #define CHECKSUM_CHECKS 5
     class AMS {
+    public:
         int mode;
         cv::Mat& image;
         sector sec;
@@ -638,7 +773,6 @@ namespace ams {
         cv::Vec3b* flatImage;
         int imageLength;
 
-    public:
         AMS(cv::Mat& image, int mode) : image(image) {
             this->image = image;
             this->mode = mode;
@@ -743,8 +877,8 @@ namespace ams {
         }
 
         // Encoded image structure
-        // [BASE][BASE+3][BASE+6][BASE+3][BASE+6][BASE+KEYSET][BASE+CHECKSUM][DATA...][TERMINATOR][BASE+CHECKSUM][BASE+3][BASE+6][BASE+3]
-        //   0     1       2        3       4           5            6          ...       n-4            n-3       n-2     n-1      n
+        // [BASE][BASE+3][BASE+6][BASE+3][BASE+KEYSET][BASE+CHECKSUM][DATA...][TERMINATOR][BASE+CHECKSUM][BASE+3][BASE+6][BASE+3]
+        //   0     1       2        3          5            6          ...        n-4            n-3        n-2     n-1     n
 
         // TERMINATOR has offset 0 (= base color)
         std::string findEncodedSector() {
@@ -962,7 +1096,6 @@ namespace ams {
     };
 
     class ams3c: public AMS {
-        int mode;
         int keyset = 0;
         std::string message;
         int checksum = 0;
@@ -972,16 +1105,29 @@ namespace ams {
             this->mode = mode;
         }
 
-        ams3c initEncode(std::string& msg) {
-            message = std::move(msg);
+        void encode(const std::string& msg) {
+            message = msg;
             checksum = computeChecksum(message);
             keyset = getSmallestKeyset(message);
+            int length = message.length() * 3;
 
-            if (not findSector(message.length() * 3)) {
-                throw std::runtime_error("No suitable sector found");
+            ImageSpecs specs = fullThresholdInfo(image);
+
+            // Encode headers:
+            // [BASE][BASE+3][BASE+6][BASE+3][SECTOR_INDEX][BASE+CHECKSUM][DATA...][BASE (0 offset)][BASE+CHECKSUM][BASE + messageEnd? 0: 1][BASE+3][BASE+6][BASE+3]
+            // [  Start identifier headers  ][AMS sec idx ][  Checksum   ][ data  ][  0 terminator ][  Checksum   ][   continuation flag   ][ End terminator block ]
+            //     1    2       3       4         5               6          ...       1                   2                    3              4        5       6
+
+            int dataSectionLength = specs.avgPixelsPerColor - 12;
+            if (dataSectionLength <= 10) {
+                throw std::runtime_error("Image is too small to encode message using ams3c");
             }
 
-            return *this;
+            for (const sector& s: findMultipleSectors(image, dataSectionLength + 12, computeThreshold(image), std::ceil(length / 3.0))) {
+                int flatStartPos = s.startX + image.cols * s.startY;
+                cv::Vec3b baseColor = image.at<cv::Vec3b>(flatStartPos);
+
+            }
         }
 
         ams3c initDecode() {
@@ -992,7 +1138,7 @@ namespace ams {
 
 
 int main() {
-    std::string message = "0767879333";
+    std::string message = "xddfgfdg!s:df!:;,sdef545";
     std::cout << "Alphabet chosen: " << getSmallestKeyset(message) << std::endl;
 
     cv::Mat image = cv::imread("lanterne.png");
